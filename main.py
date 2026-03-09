@@ -1,6 +1,7 @@
-"""多频道视频监控 - 主程序（Bilibili + YouTube）"""
+"""多频道视频监控 - 主程序（支持多Bilibili UP主 + 多YouTube频道）"""
 import json
 import logging
+import re
 import sys
 import threading
 from datetime import datetime
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import yaml
 from apscheduler.schedulers.background import BackgroundScheduler
-from flask import Flask, render_template, jsonify, request
+from flask import Flask, render_template, jsonify, request, Response
 
 from crawler import (
     check_for_updates,
@@ -25,6 +26,7 @@ from youtube_crawler import (
     load_yt_videos,
     save_yt_videos,
     fetch_yt_channel_videos,
+    _channel_id_from_info,
 )
 from summarizer import generate_summary
 
@@ -46,6 +48,16 @@ app = Flask(__name__)
 
 CONFIG_FILE = Path(__file__).parent / "config.yaml"
 
+# 每个频道一把锁: channel_key -> Lock
+_channel_locks = {}
+
+
+def _get_lock(channel_key):
+    """获取频道锁（线程安全的懒初始化）"""
+    if channel_key not in _channel_locks:
+        _channel_locks[channel_key] = threading.Lock()
+    return _channel_locks[channel_key]
+
 
 @app.template_filter("format_duration")
 def format_duration(seconds):
@@ -60,8 +72,6 @@ def format_duration(seconds):
 
 
 app.jinja_env.globals["format_duration"] = format_duration
-_bilibili_lock = threading.Lock()
-_youtube_lock = threading.Lock()
 
 
 def load_config():
@@ -70,6 +80,41 @@ def load_config():
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
     return {}
+
+
+def _build_channels(config):
+    """从配置构建统一的频道列表
+
+    返回列表，每项包含:
+        platform: "bilibili" | "youtube"
+        channel_key: 唯一标识，如 "bili_1040680334", "yt_bestpartners"
+        name: 显示名称
+        tab_url: tab 路由地址
+        info: 原始频道配置字典
+    """
+    channels = []
+
+    for ch in config.get("bilibili_channels", []):
+        mid = str(ch["mid"])
+        channels.append({
+            "platform": "bilibili",
+            "channel_key": f"bili_{mid}",
+            "name": ch.get("name", f"UP主 {mid}"),
+            "tab_url": f"/bili/{mid}",
+            "info": ch,
+        })
+
+    for ch in config.get("youtube_channels", []):
+        cid = _channel_id_from_info(ch)
+        channels.append({
+            "platform": "youtube",
+            "channel_key": f"yt_{cid}",
+            "name": ch.get("name", cid),
+            "tab_url": f"/yt/{cid}",
+            "info": ch,
+        })
+
+    return channels
 
 
 # ==================== 通用处理 ====================
@@ -117,135 +162,176 @@ def _process_video(video, config, platform="bilibili"):
 
 # ==================== Bilibili 调度 ====================
 
-def run_bilibili_check():
-    """执行一次B站检查"""
-    if not _bilibili_lock.acquire(blocking=False):
-        logger.info("[B站] 上一次检查还在进行中，跳过")
+def run_bilibili_check(channel_info, config_loader):
+    """执行一次B站频道检查"""
+    channel_key = f"bili_{channel_info['mid']}"
+    lock = _get_lock(channel_key)
+    name = channel_info.get("name", channel_key)
+
+    if not lock.acquire(blocking=False):
+        logger.info("[B站-%s] 上一次检查还在进行中，跳过", name)
         return
 
     try:
-        config = load_config()
-        new_videos, data, fetched = check_for_updates(config)
+        config = config_loader()
+        new_videos, data, fetched = check_for_updates(channel_info, config)
 
         if not fetched:
-            logger.warning("[B站] 未能获取到视频列表")
+            logger.warning("[B站-%s] 未能获取到视频列表", name)
             return
 
         if not new_videos:
-            logger.info("[B站] 没有新视频")
+            logger.info("[B站-%s] 没有新视频", name)
             data["last_check"] = datetime.now().isoformat()
-            save_videos(data)
+            save_videos(data, channel_key)
             return
 
-        logger.info("[B站] 发现 %d 个新视频！", len(new_videos))
+        logger.info("[B站-%s] 发现 %d 个新视频！", name, len(new_videos))
 
         for video in new_videos:
-            logger.info("[B站] 新视频: %s", video["title"])
+            logger.info("[B站-%s] 新视频: %s", name, video["title"])
             _process_video(video, config, "bilibili")
 
         data["videos"] = new_videos + data["videos"]
         max_videos = config.get("max_videos", 100)
         data["videos"] = data["videos"][:max_videos]
         data["last_check"] = datetime.now().isoformat()
-        save_videos(data)
+        save_videos(data, channel_key)
 
-        logger.info("[B站] 检查完成，已保存 %d 个新视频", len(new_videos))
+        logger.info("[B站-%s] 检查完成，已保存 %d 个新视频", name, len(new_videos))
 
     except Exception as e:
-        logger.error("[B站] 检查过程中出错: %s", e, exc_info=True)
+        logger.error("[B站-%s] 检查过程中出错: %s", name, e, exc_info=True)
     finally:
-        _bilibili_lock.release()
+        lock.release()
 
 
 # ==================== YouTube 调度 ====================
 
-def run_youtube_check():
-    """执行一次YouTube检查"""
-    if not _youtube_lock.acquire(blocking=False):
-        logger.info("[YouTube] 上一次检查还在进行中，跳过")
+def run_youtube_check(channel_info, config_loader):
+    """执行一次YouTube频道检查"""
+    cid = _channel_id_from_info(channel_info)
+    channel_key = f"yt_{cid}"
+    lock = _get_lock(channel_key)
+    name = channel_info.get("name", channel_key)
+
+    if not lock.acquire(blocking=False):
+        logger.info("[YouTube-%s] 上一次检查还在进行中，跳过", name)
         return
 
     try:
-        config = load_config()
-        new_videos, data, fetched = check_yt_for_updates(config)
+        config = config_loader()
+        new_videos, data, fetched = check_yt_for_updates(channel_info, config)
 
         if not fetched:
-            logger.warning("[YouTube] 未能获取到视频列表")
+            logger.warning("[YouTube-%s] 未能获取到视频列表", name)
             return
 
         if not new_videos:
-            logger.info("[YouTube] 没有新视频")
+            logger.info("[YouTube-%s] 没有新视频", name)
             data["last_check"] = datetime.now().isoformat()
-            save_yt_videos(data)
+            save_yt_videos(data, channel_key)
             return
 
-        logger.info("[YouTube] 发现 %d 个新视频！", len(new_videos))
+        logger.info("[YouTube-%s] 发现 %d 个新视频！", name, len(new_videos))
 
         for video in new_videos:
-            logger.info("[YouTube] 新视频: %s", video["title"])
+            logger.info("[YouTube-%s] 新视频: %s", name, video["title"])
             _process_video(video, config, "youtube")
 
         data["videos"] = new_videos + data["videos"]
         max_videos = config.get("max_videos", 100)
         data["videos"] = data["videos"][:max_videos]
         data["last_check"] = datetime.now().isoformat()
-        save_yt_videos(data)
+        save_yt_videos(data, channel_key)
 
-        logger.info("[YouTube] 检查完成，已保存 %d 个新视频", len(new_videos))
+        logger.info("[YouTube-%s] 检查完成，已保存 %d 个新视频", name, len(new_videos))
 
     except Exception as e:
-        logger.error("[YouTube] 检查过程中出错: %s", e, exc_info=True)
+        logger.error("[YouTube-%s] 检查过程中出错: %s", name, e, exc_info=True)
     finally:
-        _youtube_lock.release()
+        lock.release()
 
 
 # ==================== 路由 ====================
 
 @app.route("/")
 def index():
-    """H5主页面 - 默认显示B站tab"""
-    return _render_page("bilibili")
-
-
-@app.route("/youtube")
-def youtube_page():
-    """YouTube tab 页面"""
-    return _render_page("youtube")
-
-
-def _render_page(active_tab):
-    """渲染页面，带 tab 信息"""
+    """首页 - 重定向到第一个频道"""
     config = load_config()
+    channels = _build_channels(config)
+    if channels:
+        return _render_page(channels[0]["channel_key"])
+    return "未配置任何频道，请编辑 config.yaml", 404
 
-    # B站数据
-    bili_data = load_videos()
-    bili_videos = bili_data.get("videos", [])
-    for v in bili_videos:
-        if v.get("thumbnail"):
-            v["thumbnail_proxy"] = f"/api/thumb/{v['id']}"
 
-    # YouTube数据
-    yt_data = load_yt_videos()
-    yt_videos = yt_data.get("videos", [])
+@app.route("/bili/<mid>")
+def bilibili_page(mid):
+    """B站频道页面"""
+    return _render_page(f"bili_{mid}")
+
+
+@app.route("/yt/<channel_id>")
+def youtube_page(channel_id):
+    """YouTube频道页面"""
+    return _render_page(f"yt_{channel_id}")
+
+
+def _render_page(active_channel_key):
+    """渲染页面，根据频道key动态加载数据"""
+    config = load_config()
+    channels = _build_channels(config)
+
+    # 找到当前活跃频道
+    active_channel = None
+    for ch in channels:
+        if ch["channel_key"] == active_channel_key:
+            active_channel = ch
+            break
+
+    if not active_channel:
+        return "频道未找到", 404
+
+    platform = active_channel["platform"]
+
+    # 加载当前频道的视频数据
+    if platform == "bilibili":
+        data = load_videos(active_channel_key)
+        videos = data.get("videos", [])
+        # B站缩略图代理
+        for v in videos:
+            if v.get("thumbnail"):
+                v["thumbnail_proxy"] = f"/api/thumb/{active_channel_key}/{v['id']}"
+    else:
+        data = load_yt_videos(active_channel_key)
+        videos = data.get("videos", [])
+
+    # 构建频道外链
+    if platform == "bilibili":
+        mid = active_channel["info"]["mid"]
+        header_link = f"https://space.bilibili.com/{mid}"
+    else:
+        url = active_channel["info"].get("url", "")
+        # 提取频道主页 URL（去掉 /videos 后缀）
+        header_link = re.sub(r"/videos$", "", url)
 
     return render_template(
         "index.html",
-        active_tab=active_tab,
-        bili_videos=bili_videos,
-        bili_last_check=bili_data.get("last_check"),
-        yt_videos=yt_videos,
-        yt_last_check=yt_data.get("last_check"),
-        uploader_name=config.get("uploader_name", ""),
-        mid=config.get("mid", ""),
-        yt_channel_name=config.get("youtube_channel_name", "Best Partners TV"),
+        channels=channels,
+        active_channel_key=active_channel_key,
+        active_channel=active_channel,
+        platform=platform,
+        videos=videos,
+        last_check=data.get("last_check"),
+        header_link=header_link,
     )
 
 
-@app.route("/api/thumb/<video_id>")
-def api_thumb(video_id):
+@app.route("/api/thumb/<channel_key>/<video_id>")
+def api_thumb(channel_key, video_id):
     """代理B站缩略图，绕过防盗链"""
     import requests as req
-    data = load_videos()
+    data = load_videos(channel_key)
     thumb_url = ""
     for v in data.get("videos", []):
         if v["id"] == video_id:
@@ -259,115 +345,150 @@ def api_thumb(video_id):
             "Referer": "https://www.bilibili.com",
             "User-Agent": "Mozilla/5.0",
         }, timeout=10)
-        from flask import Response
         return Response(resp.content, content_type=resp.headers.get("Content-Type", "image/jpeg"))
     except Exception:
         return "", 502
 
 
-@app.route("/api/videos")
-def api_videos():
-    """B站视频数据API"""
-    data = load_videos()
-    return jsonify(data)
-
-
-@app.route("/api/yt_videos")
-def api_yt_videos():
-    """YouTube视频数据API"""
-    data = load_yt_videos()
-    return jsonify(data)
-
-
-@app.route("/api/check", methods=["POST"])
-def api_manual_check():
-    """手动触发检查"""
-    platform = request.args.get("platform", "bilibili")
-    if platform == "youtube":
-        threading.Thread(target=run_youtube_check, daemon=True).start()
+@app.route("/api/videos/<channel_key>")
+def api_videos(channel_key):
+    """频道视频数据API"""
+    if channel_key.startswith("bili_"):
+        data = load_videos(channel_key)
     else:
-        threading.Thread(target=run_bilibili_check, daemon=True).start()
-    return jsonify({"status": "ok", "message": f"{platform} 检查已触发"})
+        data = load_yt_videos(channel_key)
+    return jsonify(data)
 
 
-@app.route("/api/mark_read/<video_id>", methods=["POST"])
-def api_mark_read(video_id):
+@app.route("/api/check/<channel_key>", methods=["POST"])
+def api_manual_check(channel_key):
+    """手动触发某个频道的检查"""
+    config = load_config()
+    channels = _build_channels(config)
+
+    target = None
+    for ch in channels:
+        if ch["channel_key"] == channel_key:
+            target = ch
+            break
+
+    if not target:
+        return jsonify({"status": "error", "message": "频道未找到"}), 404
+
+    if target["platform"] == "bilibili":
+        threading.Thread(
+            target=run_bilibili_check,
+            args=(target["info"], load_config),
+            daemon=True,
+        ).start()
+    else:
+        threading.Thread(
+            target=run_youtube_check,
+            args=(target["info"], load_config),
+            daemon=True,
+        ).start()
+
+    return jsonify({"status": "ok", "message": f"{target['name']} 检查已触发"})
+
+
+@app.route("/api/mark_read/<channel_key>/<video_id>", methods=["POST"])
+def api_mark_read(channel_key, video_id):
     """标记视频为已读"""
-    platform = request.args.get("platform", "bilibili")
-
-    if platform == "youtube":
-        data = load_yt_videos()
+    if channel_key.startswith("bili_"):
+        data = load_videos(channel_key)
         for v in data["videos"]:
             if v["id"] == video_id:
                 v["is_new"] = False
                 break
-        save_yt_videos(data)
+        save_videos(data, channel_key)
     else:
-        data = load_videos()
+        data = load_yt_videos(channel_key)
         for v in data["videos"]:
             if v["id"] == video_id:
                 v["is_new"] = False
                 break
-        save_videos(data)
+        save_yt_videos(data, channel_key)
     return jsonify({"status": "ok"})
 
 
 # ==================== 初始化 ====================
 
-def initial_bilibili_check(config):
-    """B站首次初始化"""
-    data = load_videos()
-    if not data["videos"]:
-        logger.info("[B站] 首次运行，正在获取UP主视频列表...")
-        fetched = fetch_channel_videos(config, limit=10)
-        if fetched:
-            for video in fetched:
-                _process_video(video, config, "bilibili")
-            data["videos"] = fetched
-            data["last_check"] = datetime.now().isoformat()
-            save_videos(data)
-            logger.info("[B站] 初始化完成，获取了 %d 个视频", len(fetched))
+def initial_channel_check(channel, config):
+    """首次初始化频道数据"""
+    platform = channel["platform"]
+    channel_key = channel["channel_key"]
+    channel_info = channel["info"]
+    name = channel["name"]
 
-
-def initial_youtube_check(config):
-    """YouTube首次初始化"""
-    data = load_yt_videos()
-    if not data["videos"]:
-        logger.info("[YouTube] 首次运行，正在获取频道视频列表...")
-        fetched = fetch_yt_channel_videos(config, limit=10)
-        if fetched:
-            for video in fetched:
-                _process_video(video, config, "youtube")
-            data["videos"] = fetched
-            data["last_check"] = datetime.now().isoformat()
-            save_yt_videos(data)
-            logger.info("[YouTube] 初始化完成，获取了 %d 个视频", len(fetched))
+    if platform == "bilibili":
+        data = load_videos(channel_key)
+        if not data["videos"]:
+            logger.info("[B站-%s] 首次运行，正在获取UP主视频列表...", name)
+            fetched = fetch_channel_videos(channel_info, config, limit=10)
+            if fetched:
+                for video in fetched:
+                    _process_video(video, config, "bilibili")
+                data["videos"] = fetched
+                data["last_check"] = datetime.now().isoformat()
+                save_videos(data, channel_key)
+                logger.info("[B站-%s] 初始化完成，获取了 %d 个视频", name, len(fetched))
+    else:
+        data = load_yt_videos(channel_key)
+        if not data["videos"]:
+            logger.info("[YouTube-%s] 首次运行，正在获取频道视频列表...", name)
+            fetched = fetch_yt_channel_videos(channel_info, config, limit=10)
+            if fetched:
+                for video in fetched:
+                    _process_video(video, config, "youtube")
+                data["videos"] = fetched
+                data["last_check"] = datetime.now().isoformat()
+                save_yt_videos(data, channel_key)
+                logger.info("[YouTube-%s] 初始化完成，获取了 %d 个视频", name, len(fetched))
 
 
 def main():
     config = load_config()
-    bili_interval = config.get("check_interval_minutes", 60)
-    yt_interval = config.get("youtube_check_interval_minutes", 60)
+    channels = _build_channels(config)
+    interval = config.get("check_interval_minutes", 60)
     port = config.get("web_port", 8686)
 
     (Path(__file__).parent / "data").mkdir(exist_ok=True)
 
-    # B站初始化
-    threading.Thread(target=initial_bilibili_check, args=(config,), daemon=True).start()
+    # 初始化所有频道（每个频道一个线程，错开启动）
+    import time as _time
+    for i, ch in enumerate(channels):
+        def _init(channel=ch, delay=i * 5):
+            _time.sleep(delay)
+            initial_channel_check(channel, config)
 
-    # YouTube初始化（稍微延迟，避免同时争抢资源）
-    def delayed_yt_init():
-        import time
-        time.sleep(5)
-        initial_youtube_check(config)
+        threading.Thread(target=_init, daemon=True).start()
 
-    threading.Thread(target=delayed_yt_init, daemon=True).start()
-
+    # 为每个频道创建定时任务
     scheduler = BackgroundScheduler()
-    scheduler.add_job(run_bilibili_check, "interval", minutes=bili_interval, id="bilibili_check")
-    scheduler.add_job(run_youtube_check, "interval", minutes=yt_interval, id="youtube_check")
+
+    for ch in channels:
+        if ch["platform"] == "bilibili":
+            scheduler.add_job(
+                run_bilibili_check,
+                "interval",
+                minutes=interval,
+                id=ch["channel_key"],
+                args=[ch["info"], load_config],
+            )
+        else:
+            scheduler.add_job(
+                run_youtube_check,
+                "interval",
+                minutes=interval,
+                id=ch["channel_key"],
+                args=[ch["info"], load_config],
+            )
+
     scheduler.start()
-    logger.info("定时任务已启动: B站每%d分钟, YouTube每%d分钟", bili_interval, yt_interval)
+
+    channel_names = [f"{ch['name']}({ch['platform']})" for ch in channels]
+    logger.info("定时任务已启动: %d 个频道, 每%d分钟检查: %s",
+                len(channels), interval, ", ".join(channel_names))
 
     logger.info("H5页面地址: http://localhost:%d", port)
     try:
