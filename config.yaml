@@ -1,0 +1,42 @@
+# 多频道视频监控配置
+# 添加新频道只需在对应列表中增加一项即可，无需修改代码
+
+# ===== Bilibili 频道列表 =====
+bilibili_channels:
+  - mid: 1040680334
+    name: "山河君 Ace"
+
+# ===== YouTube 频道列表 =====
+youtube_channels:
+  - url: "https://www.youtube.com/@bestpartners/videos"
+    name: "Best Partners TV"
+    recent_days: 1
+
+# ===== YouTube 全局设置 =====
+# YouTube代理（访问YouTube需要）
+youtube_proxy: "socks5://127.0.0.1:1080"
+
+# ===== 通用配置 =====
+# 检查间隔（分钟）
+check_interval_minutes: 60
+
+# Web服务器端口
+web_port: 8686
+
+# 最多保留的视频数量
+max_videos: 100
+
+# 摘要方式: "extractive"（提取式，无需API）/ "dashscope"（阿里云百炼）/ "openai"
+summary_method: "dashscope"
+
+# ===== 阿里云百炼 DashScope 配置 =====
+# 填入你的 API Key（从 https://bailian.console.aliyun.com/ 获取）
+dashscope_api_key: "sk-fd73d3116e434414b70f697e320947fc"
+
+# 摘要生成使用的大模型（可选: qwen-plus, qwen-turbo, qwen-max）
+dashscope_summary_model: "qwen-plus"
+
+# ===== OpenAI配置（仅当summary_method为openai时需要）=====
+# openai_api_key: "sk-xxx"
+# openai_base_url: "https://api.openai.com/v1"
+# openai_model: "gpt-4o-mini"
